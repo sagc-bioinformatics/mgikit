@@ -26,6 +26,7 @@ env_logger = "0.10.1"
 sysinfo = "0.24.0"
 num_cpus = "1.16.0"
 crossbeam-channel = "0.5.15"
+anyhow = "1.0"
 
 [dev-dependencies]
 md5 = "0.7.0"

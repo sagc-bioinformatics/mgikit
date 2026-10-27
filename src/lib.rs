@@ -9,7 +9,6 @@ use file_utils::{
 use log::{debug, info, warn};
 use memchr::{memchr, memchr_iter};
 use std::collections::{HashMap, HashSet};
-use std::error::Error;
 use std::fs;
 use std::io::BufRead;
 use std::path::Path;
@@ -18,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 use variables::{I5_COLUMN, I7_COLUMN, PROJECT_ID_COLUMN, SAMPLE_COLUMN};
+use anyhow::Result;
 
 // my modules
 mod file_utils;
@@ -517,7 +517,7 @@ fn demultiplex(
     all_index_error: bool,
     reader_threads: usize,
     processing_threads: usize,
-) -> Result<ReportManager, Box<dyn Error>> {
+) -> Result<ReportManager> {
     let start = Instant::now();
     //let dur;
 
@@ -556,7 +556,7 @@ fn demultiplex(
             buffer_info,
             run_manager.read2_has_sequence(),
             run_manager.illumina_format(),
-        );
+        )?;
     }
 
     let (full_sender_rb, full_receiver_rb) = bounded(processing_threads * 2);
@@ -750,7 +750,7 @@ fn demultiplex(
         processor_pool.push(
             thread::Builder::new()
                 .name(thread_name.clone())
-                .spawn(move || {
+                .spawn(move || -> Result<()> {
                     let curr_report_manager = analyse_fastq(
                         &sample_manager,
                         &run_manager,
@@ -768,11 +768,12 @@ fn demultiplex(
                         true,
                         &ReformatedSample::default(),
                         vec![false; 10],
-                    );
+                    )?;
 
                     let mut report_manager = report_manager_arc.lock().unwrap();
                     report_manager.update(&curr_report_manager);
-                }),
+                    Ok(())
+                })?,
         );
     }
 
@@ -793,7 +794,7 @@ fn demultiplex(
         true,
         &ReformatedSample::default(),
         vec![true; 10],
-    );
+    )?;
 
     if reader_threads > 0 {
         let _ = match reader_handler {
@@ -812,7 +813,7 @@ fn demultiplex(
         }
 
         for handler in processor_pool {
-            handler.unwrap().join().unwrap();
+            handler.join().map_err(|_| anyhow::anyhow!("Worker thread panicked"))??;
         }
     }
 
@@ -1372,7 +1373,7 @@ fn analyse_fastq(
     demultiplex: bool,
     reformated_sample: &ReformatedSample,
     mut warnings_ls: Vec<bool>,
-) -> ReportManager {
+) -> Result<ReportManager> {
     let curr_thread = thread::current().name().unwrap_or("Unnamed").to_string();
     info!("Thread ({}) has started.", curr_thread);
     let mut samples_reads: Vec<SampleData> = if demultiplex {
@@ -1382,14 +1383,14 @@ fn analyse_fastq(
             buffer_info,
             run_manager.read2_has_sequence(),
             run_manager.illumina_format(),
-        )
+        )?
     } else {
         let mut sample = SampleData::new(
             reformated_sample.sample_label().clone(),
             run_manager.paired_read_input(),
             run_manager.read2_has_sequence(),
             buffer_info.clone(),
-            run_manager.create_illumina_header_prefix(),
+            run_manager.create_illumina_header_prefix()?,
         );
         sample.create_files(
             run_manager.lane(),
@@ -1600,10 +1601,10 @@ fn analyse_fastq(
 
     // should update run reports on here
     report_manager.set_sample_total_reads();
-    report_manager
+    Ok(report_manager)
 }
 
-pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) {
+pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) -> Result<()> {
     //let arg_input_folder_path: &String = demultiplex_command.get_one::<String>("arg_input_folder_path").unwrap();
     //let mut arg_read1_file_path: String = demultiplex_command.get_one::<String>("arg_read1_file_path").unwrap().to_string();
     //let mut arg_read2_file_path: String = demultiplex_command.get_one::<String>("arg_read2_file_path").unwrap().to_string();
@@ -1642,7 +1643,7 @@ pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) {
             .get_one::<String>("arg_ambiguous_label")
             .unwrap()
             .to_string(),
-    );
+    )?;
 
     let mut run_manager = RunManager::new(
         demultiplex_command
@@ -1709,8 +1710,8 @@ pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) {
         *demultiplex_command
             .get_one::<bool>("arg_mgi_full_header")
             .unwrap(),
-    );
-    let (barcode_read_info, paired_read_info) = run_manager.get_read_information();
+    )?;
+    let (barcode_read_info, paired_read_info) = run_manager.get_read_information()?;
     if run_manager.lane().len() == 0 {
         info!("lane detected in the read header will be used for this run!");
         run_manager.set_lane(barcode_read_info.lane().clone());
@@ -1726,7 +1727,7 @@ pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) {
         run_manager.set_read2_has_sequence(false);
     }
 
-    run_manager.confirm_format();
+    run_manager.confirm_format()?;
     let compression_buffer_size = *demultiplex_command
         .get_one::<usize>("arg_compression_buffer_size")
         .unwrap();
@@ -1745,7 +1746,7 @@ pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) {
             .unwrap(),
         compression_buffer_size - 2 * barcode_read_info.read_length() - 2 * paired_read_info.read_length(),
         writing_buffer_size,
-    );
+    )?;
     let arg_memory: f64 = *demultiplex_command.get_one::<f64>("arg_memory").unwrap();
     if 0.0 < arg_memory && arg_memory <= 0.5 {
         panic!("Requested memory should be greater than 0.5 GB!");
@@ -1792,7 +1793,7 @@ pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) {
     };
 
     let max_buffer_size = calculate_largest_buffer_size(
-        get_available_memory(arg_memory),
+        get_available_memory(arg_memory)?,
         sample_manager.get_sample_count(),
         buffer_info.compression_buffer_size(),
         !run_manager.paired_read_input(),
@@ -1853,6 +1854,8 @@ pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) {
         }
         Err(err) => eprintln!("Error: {}", err),
     };
+
+    Ok(())
 }
 
 pub fn merge_qc_reports(
@@ -1945,14 +1948,14 @@ pub fn merge_qc_reports(
     //for (sample_id, val) in map.iter_mut() {  }
 }
 
-pub fn detect_template(template_command: &ArgMatches) {
+pub fn detect_template(template_command: &ArgMatches) -> Result<()> {
     let start = Instant::now();
     let sample_manager = SampleManager::from_simple_sheet(
         template_command
             .get_one::<String>("arg_sample_sheet_file_path")
             .unwrap()
             .to_string(),
-    );
+    )?;
 
     let path = Path::new(template_command.get_one::<String>("arg_ouput_dir").unwrap());
 
@@ -2002,7 +2005,7 @@ pub fn detect_template(template_command: &ArgMatches) {
         true,
         true,
         false,
-    );
+    )?;
 
     let input_barcode_length: usize = *template_command
         .get_one::<usize>("arg_barcode_length")
@@ -2018,7 +2021,7 @@ pub fn detect_template(template_command: &ArgMatches) {
         .unwrap();
     let add_umi: bool = !template_command.get_one::<bool>("arg_no_umi").unwrap();
 
-    let (barcode_read_info, paired_read_info) = run_manager.get_read_information();
+    let (barcode_read_info, paired_read_info) = run_manager.get_read_information()?;
     let sample_indexes = sample_manager.get_samples_indices().unwrap();
 
     let barcode_length: usize;
@@ -2261,9 +2264,11 @@ pub fn detect_template(template_command: &ArgMatches) {
         read_cntr,
         dur.as_secs()
     );
+
+    Ok(())
 }
 
-pub fn reformat(reformat_command: &ArgMatches) -> Result<(), Box<dyn Error>> {
+pub fn reformat(reformat_command: &ArgMatches) -> Result<()> {
     let reporting_level: usize = *reformat_command
         .get_one::<usize>("arg_report_level")
         .unwrap();
@@ -2319,14 +2324,14 @@ pub fn reformat(reformat_command: &ArgMatches) -> Result<(), Box<dyn Error>> {
             .get_one::<bool>("arg_check_content")
             .unwrap(),
         false,
-    );
-    let (barcode_read_info, paired_read_info) = run_manager.get_read_information();
+    )?;
+    let (barcode_read_info, paired_read_info) = run_manager.get_read_information()?;
     if run_manager.lane().len() == 0 {
         info!("lane detected in the read header will be used for this run!");
         run_manager.set_lane(barcode_read_info.lane().clone());
     }
 
-    run_manager.confirm_format();
+    run_manager.confirm_format()?;
     let compression_buffer_size = *reformat_command
         .get_one::<usize>("arg_compression_buffer_size")
         .unwrap();
@@ -2372,7 +2377,7 @@ pub fn reformat(reformat_command: &ArgMatches) -> Result<(), Box<dyn Error>> {
             .get_one::<String>("arg_barcode")
             .unwrap()
             .to_string(),
-    );
+    )?;
 
     let mut buffer_info = BufferInfo::new(
         writing_buffer_size,
@@ -2382,14 +2387,14 @@ pub fn reformat(reformat_command: &ArgMatches) -> Result<(), Box<dyn Error>> {
             .unwrap(),
         compression_buffer_size - 2 * barcode_read_info.read_length() - 2 * paired_read_info.read_length(),
         writing_buffer_size,
-    );
+    )?;
 
     let arg_memory: f64 = *reformat_command.get_one::<f64>("arg_memory").unwrap();
     if 0.0 < arg_memory && arg_memory <= 0.5 {
         panic!("Requested memory should be greater than 0.5 GB!");
     }
     let max_buffer_size = calculate_largest_buffer_size(
-        get_available_memory(arg_memory),
+        get_available_memory(arg_memory)?,
         1,
         buffer_info.compression_buffer_size(),
         !run_manager.paired_read_input(),
@@ -2403,7 +2408,7 @@ pub fn reformat(reformat_command: &ArgMatches) -> Result<(), Box<dyn Error>> {
             run_manager.paired_read_input(),
             run_manager.read2_has_sequence(),
             buffer_info.clone(),
-            run_manager.create_illumina_header_prefix(),
+            run_manager.create_illumina_header_prefix()?,
         );
         sample.create_files(
             run_manager.lane(),
@@ -2438,7 +2443,7 @@ pub fn reformat(reformat_command: &ArgMatches) -> Result<(), Box<dyn Error>> {
         false,
         &reformated_sample,
         vec![true; 10],
-    );
+    )?;
 
     if reporting_level > 0 {
         report_manager.prepare_final_data(

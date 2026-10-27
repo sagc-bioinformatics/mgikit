@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::{ Path, PathBuf };
 use log::info;
-use core::panic;
 use flate2::read::MultiGzDecoder;
 use std::io::{ self, BufReader, BufWriter, Read, Write };
 use std::fs::File;
@@ -10,6 +9,7 @@ use crossbeam_channel::{ Receiver, Sender };
 use memchr::memchr_iter;
 use log::debug;
 use std::mem;
+use anyhow::{bail, Result};
 
 pub struct RawReader {
     sender: Sender<(usize, Vec<u8>)>,
@@ -191,15 +191,17 @@ pub fn send_raw_data_buffers<R: Read>(
     return true;
 }
 
-pub fn check_file<P: AsRef<Path>>(path: &P) {
+pub fn check_file<P: AsRef<Path>>(path: &P) -> Result<()> {
     if !path.as_ref().is_file() {
-        panic!("File is not accessible: {}", path.as_ref().display());
+        bail!("File is not accessible: {}", path.as_ref().display());
     }
+    Ok(())
 }
 
-pub fn create_folder<P: AsRef<Path>>(path: &P) {
+pub fn create_folder<P: AsRef<Path>>(path: &P) -> Result<()>{
     info!("A directory is created: {}", path.as_ref().display());
-    fs::create_dir_all(path.as_ref()).unwrap();
+    fs::create_dir_all(path.as_ref())?;
+    Ok(())
 }
 
 pub fn get_buf_reader(input_file: &PathBuf) -> BufReader<MultiGzDecoder<File>> {

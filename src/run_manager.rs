@@ -4,10 +4,10 @@ use chrono::prelude::Local;
 use std::fs::File;
 use std::io::{ self, BufRead };
 use log::{ info, error, warn };
-use core::panic;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use anyhow::{bail, Result};
 
 #[derive(Getters, Setters, CopyGetters, Clone, Default)]
 pub struct RunManager {
@@ -72,12 +72,12 @@ impl RunManager {
         ignore_undetermined: bool,
         check_content: bool,
         mgi_full_header: bool
-    ) -> Self {
+    ) -> Result<Self> {
         let (paired_read_file_path_final, read_barcode_file_path_final, _) = if input_dir.len() > 0 {
             info!("Input directory: {}", &input_dir);
-            get_read_files_from_input_dir(&input_dir, &read1_file_name_suf, &read2_file_name_suf)
+            get_read_files_from_input_dir(&input_dir, &read1_file_name_suf, &read2_file_name_suf)?
         } else {
-            validate_and_assigne_input_reads(&read1_file_path, &read2_file_path)
+            validate_and_assigne_input_reads(&read1_file_path, &read2_file_path)?
         };
 
         let (mut final_instrument, mut final_run) = if instrument.len() == 0 || run.len() == 0 {
@@ -86,7 +86,7 @@ impl RunManager {
                     &PathBuf::from(info_file),
                     &PathBuf::new(),
                     &read_barcode_file_path_final
-                )
+                )?
             )
         } else {
             (String::new(), String::new())
@@ -107,19 +107,19 @@ impl RunManager {
             &ouput_dir,
             &report_dir,
             force
-        );
+        )?;
         info!("Output directory: {}", output_directory.display());
         info!("Reports directory: {}", report_directory.display());
         info!("MGI input fastq files:  {}", mgi_data);
         info!("Validate fastq content: {}", check_content);
         info!("Trim Barcode: {}", !keep_barcode);
         if illumina_format && !mgi_data {
-            panic!(
+            bail!(
                 "mgikit does not refomat output files in Illumina foramt unless the input fastq files are in MGI format! Disable `--not-mgi` or enable `--disable-illumina-format`"
             );
         }
 
-        Self {
+        Ok(Self {
             input_dir: PathBuf::from(input_dir),
             barcode_reads: read_barcode_file_path_final,
             paired_reads: paired_read_file_path_final,
@@ -139,10 +139,10 @@ impl RunManager {
             paired_read_info: ReadInfo::default(),
             check_content,
             mgi_full_header,
-        }
+        })
     }
 
-    pub fn confirm_format(&self) {
+    pub fn confirm_format(&self) -> Result<()> {
         if self.illumina_format {
             info!("Output format is Illumina");
             if self.run.is_empty() || self.instrument.is_empty() || self.flowcell().is_empty() || self.run.is_empty(){
@@ -153,7 +153,7 @@ impl RunManager {
                     self.run,
                     self.flowcell()
                 );
-                panic!("Missing mandatory information!");
+                bail!("Missing mandatory information!");
             }
         } else {
             info!("Output format is MGI");
@@ -161,9 +161,10 @@ impl RunManager {
                 info!("Sample barcode and UMI if available will be written into the read header.");
             }
         }
+        Ok(())
     }
 
-    pub fn create_illumina_header_prefix(&self) -> String {
+    pub fn create_illumina_header_prefix(&self) -> Result<String> {
         if self.instrument.is_empty() || self.lane.is_empty() || self.flowcell().is_empty() || self.run.is_empty() {
             error!(
                 "Missing information for Illumina header! instrument: {}, lane: {}, run{}, flowcell: {}",
@@ -172,8 +173,7 @@ impl RunManager {
                 self.run,
                 self.flowcell()
             );
-            panic!("Missing mandatory information!");
-            //return String::new();
+            bail!("Missing mandatory information!");
         }
         let mut header = String::from("@");
         header.push_str(&self.instrument);
@@ -182,7 +182,7 @@ impl RunManager {
         header.push(':');
         header.push_str(&self.flowcell());
         header.push(':');
-        header
+        Ok(header)
     }
 
     pub fn l_position(&self) -> usize {
@@ -217,32 +217,7 @@ impl RunManager {
         self.barcode_read_info.set_flowcell(flowcell);
     }
 
-    pub fn get_read_information(&mut self) -> (ReadInfo, ReadInfo) {
-        /*
-        if self.lane.len() == 0 {
-            lane = format!("L0{}", header_lane);
-        }else{
-            if lane != format!("L0{}", header_lane){
-                warn!("The lane in the read header (L0{}) does not match with the lane provided or extracted from the input file name {}!", header_lane, lane);
-            }
-        }
-        if illumina_format {
-            info!("Read header and Output files: Illumina format.");
-            info!("Instrumnet: {}", instrument);
-            info!("Run: {}", run);
-            info!("Lane: {}", lane);
-            if lane.len() == 0 || instrument.len() == 0 || run.len() == 0 {
-                panic!("Instrument id, lane number and run number are required for QC reports and when Illumina format is requested!")
-            }
-        }else {
-            info!("Read header and Output files: MGI format.");
-            info!("Lane: {}", lane);
-            if lane.len() == 0 {
-                panic!("Lane number is required for QC reports!")
-            }
-        }
-        */
-
+    pub fn get_read_information(&mut self) -> Result<(ReadInfo, ReadInfo)> {
         //  Get reads information
         let whole_paired_read_len: usize;
         let barcode_read_length: usize;
@@ -264,7 +239,7 @@ impl RunManager {
             l_position = 0;
             header_lane = String::new();
         } else {
-            (flowcell, l_position, header_lane) = get_flowcell_lane_info(&header);
+            (flowcell, l_position, header_lane) = get_flowcell_lane_info(&header)?;
             //info!("Detected flowcell from the header of the first read is {}.", flowcell);
             info!("Detected lane from the header of the first read is {}.", header_lane);
             if !"1234".contains(&header_lane) {
@@ -282,7 +257,7 @@ impl RunManager {
         );
 
         if !only_plus_r2 && !dynamic_demultiplexing {
-            panic!(
+            bail!(
                 "Expected read format is not satisified. You can try rerunning using --flexible parameter."
             );
         }
@@ -295,7 +270,7 @@ impl RunManager {
             paired_read_length = seq.chars().count() - 1;
             only_plus_r1 = plus == "+\n";
             if !only_plus_r1 {
-                panic!(
+                bail!(
                     "Expected read format is not satisified. You can try running --flexible command."
                 );
             }
@@ -314,7 +289,7 @@ impl RunManager {
 
         info!("The length of the read with barcode is: {}", barcode_read_length);
         info!("The length of the paired read is: {}", paired_read_length);
-        (barcode_read, paired_read)
+        Ok((barcode_read, paired_read))
     }
 }
 
@@ -355,7 +330,7 @@ fn get_lane_from_file(file_name: &PathBuf, loc: usize, sep: char) -> String {
     String::new()
 }
 
-fn validate_and_assigne_input_reads(r1: &String, r2: &String) -> (PathBuf, PathBuf, bool) {
+fn validate_and_assigne_input_reads(r1: &String, r2: &String) -> Result<(PathBuf, PathBuf, bool)> {
     let barcode_read;
     let mut paired_read = String::new();
 
@@ -372,16 +347,16 @@ fn validate_and_assigne_input_reads(r1: &String, r2: &String) -> (PathBuf, PathB
         info!("Read with Barcode or R2: {}", barcode_read);
 
         if paired_read.len() == 0 {
-            panic!("Input reads are invalid! For single end fastq, use -f or -i parameters!");
+            bail!("Input reads are invalid! For single end fastq, use -f or -i parameters!");
         }
-        check_file(&paired_read);
+        check_file(&paired_read)?;
     }
 
     if barcode_read.len() == 0 {
-        panic!("Input reads are invalid! check the path {}", barcode_read);
+        bail!("Input reads are invalid! check the path {}", barcode_read);
     }
-    check_file(&barcode_read);
-    (PathBuf::from(paired_read), PathBuf::from(barcode_read), r2.len() == 0)
+    check_file(&barcode_read)?;
+    Ok((PathBuf::from(paired_read), PathBuf::from(barcode_read), r2.len() == 0))
 }
 
 fn get_read_parts(reader: &mut dyn BufRead) -> (String, String, String, String) {
@@ -397,7 +372,7 @@ fn get_read_parts(reader: &mut dyn BufRead) -> (String, String, String, String) 
     (header, seq, info, quality)
 }
 
-fn get_flowcell_lane_info(mgi_header: &String) -> (String, usize, String) {
+fn get_flowcell_lane_info(mgi_header: &String) -> Result<(String, usize, String)> {
     let mut l_position = mgi_header.len() - 1;
     for header_chr in mgi_header.chars().rev() {
         if header_chr == 'L' {
@@ -408,20 +383,20 @@ fn get_flowcell_lane_info(mgi_header: &String) -> (String, usize, String) {
     }
 
     if l_position == 0 {
-        panic!("Can not find the flowcell id in this header {}!", mgi_header);
+        bail!("Can not find the flowcell id in this header {}!", mgi_header);
     }
     let flowcell = mgi_header[1..l_position].to_string();
     let lane = mgi_header[l_position + 1..l_position + 2].to_string();
 
     info!("Detected flowcell from the header of the first read is {}.", flowcell);
-    (flowcell, l_position, lane)
+    Ok((flowcell, l_position, lane))
 }
 
 fn get_read_files_from_input_dir(
     in_dir: &String,
     r1_suf: &String,
     r2_suf: &String
-) -> (PathBuf, PathBuf, bool) {
+) -> Result<(PathBuf, PathBuf, bool)> {
     if in_dir.len() > 0 {
         let entries = fs
             ::read_dir(in_dir)
@@ -445,30 +420,30 @@ fn get_read_files_from_input_dir(
             }
         }
         if found == 0 {
-            panic!(
+            bail!(
                 "Can not find files that ends with {} or {} under the directory {}",
                 in_dir,
                 r1_suf,
                 r2_suf
             );
         }
-        validate_and_assigne_input_reads(&r1_path, &r2_path)
+        return Ok(validate_and_assigne_input_reads(&r1_path, &r2_path)?)
     } else {
-        panic!("input directory is not provided!");
+        bail!("input directory is not provided!");
     }
 }
 
-fn find_info_file<P: AsRef<Path>>(info_file_arg: &P, input_dir: &P, r_file: &P) -> PathBuf {
+fn find_info_file<P: AsRef<Path>>(info_file_arg: &P, input_dir: &P, r_file: &P) -> Result<PathBuf> {
     if info_file_arg.as_ref().is_file() {
-        check_file(info_file_arg);
-        return PathBuf::from(info_file_arg.as_ref());
+        check_file(info_file_arg)?;
+        return Ok(PathBuf::from(info_file_arg.as_ref()));
     } else if input_dir.as_ref().is_dir() {
         if let Ok(entries) = fs::read_dir(input_dir) {
             for entry in entries {
                 if let Ok(entry) = entry {
                     let file_name = entry.file_name();
                     if file_name.to_string_lossy() == "BioInfo.csv" {
-                        return entry.path();
+                        return Ok(entry.path());
                     }
                 }
             }
@@ -476,10 +451,10 @@ fn find_info_file<P: AsRef<Path>>(info_file_arg: &P, input_dir: &P, r_file: &P) 
     } else if r_file.as_ref().is_file() {
         let tmp_path: PathBuf = r_file.as_ref().with_file_name("BioInfo.csv");
         if tmp_path.exists() {
-            return tmp_path;
+            return Ok(tmp_path);
         }
     }
-    return PathBuf::new();
+    Ok(PathBuf::new())
 }
 
 fn parse_info_file(info_file_path: &PathBuf) -> (String, String) {
@@ -516,7 +491,7 @@ fn prepare_output_report_dir(
     ouput_dir_arg: &String,
     report_dir_arg: &String,
     force: bool
-) -> (PathBuf, PathBuf) {
+) -> Result<(PathBuf, PathBuf)> {
     let use_same_dir: bool;
     let output_directory = if ouput_dir_arg.len() == 0 {
         PathBuf::from(&Local::now().format("mgiKit_%Y%m%dT%H%M%S").to_string())
@@ -535,7 +510,7 @@ fn prepare_output_report_dir(
 
     if output_directory.is_dir() {
         if !force {
-            panic!(
+            bail!(
                 "Output directly exists. Use --froce to overwrite their data: {}",
                 output_directory.display()
             );
@@ -546,13 +521,13 @@ fn prepare_output_report_dir(
             );
         }
     } else {
-        create_folder(&output_directory);
+        create_folder(&output_directory)?;
     }
 
     if report_directory.is_dir() {
         if !use_same_dir {
             if !force {
-                panic!(
+                bail!(
                     "Report directly exists. Use --froce to overwrite their data: {}",
                     report_directory.display()
                 );
@@ -564,8 +539,8 @@ fn prepare_output_report_dir(
             }
         }
     } else {
-        create_folder(&report_directory);
+        create_folder(&report_directory)?;
     }
 
-    (output_directory, report_directory)
+    Ok((output_directory, report_directory))
 }

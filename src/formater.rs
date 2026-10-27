@@ -1,6 +1,6 @@
 use getset::{ Getters, CopyGetters };
 use log::{ info, warn };
-
+use anyhow::{bail, Result};
 #[derive(Getters, CopyGetters, Clone, Default)]
 pub struct ReformatedSample {
     #[getset(get_copy = "pub")]
@@ -19,9 +19,9 @@ impl ReformatedSample {
         sample_index: usize,
         umi_length: usize,
         barcode: String
-    ) -> Self {
+    ) -> Result<Self> {
         if sample_index < 1 {
-            panic!("Sample index (val: {}) needs to be greater than 0!", sample_index);
+            bail!("Sample index (val: {}) needs to be greater than 0!", sample_index);
         }
         info!("Sample's id, extracted from the file name is: {}", sample_label);
         info!("Sample's index to be used in file naming is: {}", sample_index);
@@ -32,12 +32,12 @@ impl ReformatedSample {
             );
         }
         info!("Umi length to be extracted from the tail of R2: {}", umi_length);
-        Self {
+        Ok(Self {
             sample_label,
             sample_index,
             umi_length,
             barcode,
-        }
+        })
     }
 }
 

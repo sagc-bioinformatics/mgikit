@@ -1,13 +1,14 @@
 use log::{info, warn};
 use sysinfo::{System, SystemExt};
+use anyhow::{bail, Result};
 
-pub fn get_available_memory(memory: f64) -> f64 {
+pub fn get_available_memory(memory: f64) -> Result<f64> {
     let mut system = System::new_all();
     system.refresh_memory();
     let sys_memory = (system.available_memory() * 1000) as f64;
     info!("Available memory is {} KB", sys_memory / 1000.0);
     if sys_memory <= 500_000_000.0 {
-        panic!("Available memory should be greater than 0.5 GB!");
+        bail!("Available memory should be greater than 0.5 GB!");
     }
 
     let available_memory = (if memory == 0.0 {
@@ -15,11 +16,11 @@ pub fn get_available_memory(memory: f64) -> f64 {
     } else {
         info!("Requested memory by the user is {} GigaByte", memory);
         if sys_memory < memory * 1000_000_000.0 {
-            panic!("Requested memory is greater than the available memory!");
+            bail!("Requested memory is greater than the available memory!");
         }
         memory * 1000_000_000.0
     }) - 500_000_000.0;
-    available_memory
+    Ok(available_memory)
 }
 
 pub fn get_cpus(requested_threads: usize, paired_read_input: bool) -> (usize, usize) {

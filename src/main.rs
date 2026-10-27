@@ -734,7 +734,10 @@ fn main() {
 
         match matches.subcommand() {
             Some(("demultiplex", demultiplex_command)) => {
-                initiate_demultiplexing(demultiplex_command);
+                if let Err(e) = initiate_demultiplexing(demultiplex_command) {
+                    eprintln!("Error: {e:#}");
+                    std::process::exit(1);
+                }
             }
             Some(("report", report_command)) => {
                 let arg_ouput_dir: &String =
@@ -750,22 +753,26 @@ fn main() {
                 merge_qc_reports(&arg_qc_report_path, arg_ouput_dir, &arg_lane, &arg_prefix);
             }
             Some(("template", template_command)) => {
-                detect_template(template_command);
+                if let Err(e) = detect_template(template_command) {
+                    eprintln!("Error: {e:#}");
+                    std::process::exit(1);
+                }
             }
             Some(("reformat", reformat_command)) => {
-                //let arg_input_folder_path: &String = reformat_command.get_one::<String>("arg_input_folder_path").unwrap();
-                match reformat(reformat_command) {
-                    Ok(_) => {}
-                    Err(err) => eprintln!("Error: {}", err),
-                };
+                if let Err(e) = reformat(reformat_command) {
+                    eprintln!("Error: {e:#}");
+                    std::process::exit(1);
+                }
             }
             Some((command_nm, _)) => {
                 error!("Unknown command `{}`. Please enter a command to perform from (demultiplex, report, template, or reformat)!", command_nm);
+                std::process::exit(1);
             }
             None => {
-                panic!(
+                error!(
                     "Please enter a command to perform from (demultiplex, report, template, or reformat)!"
                 );
+                std::process::exit(1);
             }
         }
         let dur = start.elapsed();

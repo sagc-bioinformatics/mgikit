@@ -1,7 +1,6 @@
 use getset::Getters;
 use crate::variables::*;
 use crate::file_utils::*;
-use core::panic;
 use std::io;
 use std::fs;
 use std::collections::{ HashMap, HashSet };
@@ -9,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use log::info;
 use itertools::Itertools;
+use anyhow::{bail, Result};
 
 #[derive(Getters, Clone, Default)]
 pub struct SampleManager {
@@ -42,12 +42,12 @@ impl SampleManager {
         i5_rc: bool,
         undetermined_label: String,
         ambiguous_label: String
-    ) -> Self {
+    ) -> Result<Self> {
         let sample_sheet_path = sample_sheet_path.into();
         if !sample_sheet_path.exists() {
-            panic!("Sample sheet file is invalid!");
+            bail!("Sample sheet file is invalid!");
         }
-        check_file(&sample_sheet_path);
+        check_file(&sample_sheet_path)?;
 
         let mut sample_information = load_sample_sheet(&sample_sheet_path).unwrap();
         info!("{} Samples were found in the input sample sheet.", sample_information.len());
@@ -103,31 +103,31 @@ impl SampleManager {
             ]
         );
 
-        Self {
+        Ok(Self {
             project_samples: extract_project_samples(&sample_information).unwrap(),
             all_template_data,
             writing_samples: w_s,
             unique_samples_ids: u_s,
             sample_information,
-        }
+        })
     }
 
-    pub fn from_simple_sheet<P: Into<PathBuf>>(sample_sheet_path: P) -> Self {
+    pub fn from_simple_sheet<P: Into<PathBuf>>(sample_sheet_path: P) -> Result<Self> {
         let sample_sheet_path = sample_sheet_path.into();
         if !sample_sheet_path.exists() {
-            panic!("Sample sheet file is invalid!");
+            bail!("Sample sheet file is invalid!");
         }
-        check_file(&sample_sheet_path);
+        check_file(&sample_sheet_path)?;
 
         let sample_information = load_sample_sheet(&sample_sheet_path).unwrap();
         info!("{} Samples were found in the input sample sheet.", sample_information.len());
-        Self {
+        Ok(Self {
             project_samples: extract_project_samples(&sample_information).unwrap(),
             all_template_data: Vec::new(),
             writing_samples: Vec::new(),
             unique_samples_ids: Vec::new(),
             sample_information,
-        }
+        })
     }
 
     pub fn dummy_sample(sample_label: String) -> Self {
@@ -246,7 +246,7 @@ impl SampleManager {
     }
 }
 
-pub fn parse_template(template: &String) -> Result<[usize; 10], &'static str> {
+pub fn parse_template(template: &String) -> Result<[usize; 10]> {
     let mut template_ls = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     //let vals: Vec<&str> = template.rsplit(':').unwrap();
     let mut shift = 0;
@@ -254,7 +254,7 @@ pub fn parse_template(template: &String) -> Result<[usize; 10], &'static str> {
     //debug!("template: {}", template);
     for templ_item in template.rsplit(':') {
         if !["i7", "i5", "um", "--"].contains(&&templ_item[0..2]) {
-            panic!("template ({}) does not match the expected format as explianed in mgikit documenation!", template);
+            bail!("template ({}) does not match the expected format as explianed in mgikit documenation!", template);
         }
         length = templ_item[2..]
             .parse::<usize>()
@@ -276,7 +276,7 @@ pub fn parse_template(template: &String) -> Result<[usize; 10], &'static str> {
             template_ls[8] = shift;
         } else if templ_item[0..2] != *"--" {
             //println!("Should not be here!");
-            return Err("Wrong format for template!");
+            bail!("Wrong format for template!");
         }
     }
     template_ls[9] = shift;
@@ -287,7 +287,7 @@ pub fn parse_template(template: &String) -> Result<[usize; 10], &'static str> {
     Ok(template_ls)
 }
 
-pub fn load_sample_sheet(filename: &Path) -> Result<Vec<Vec<String>>, io::Error> {
+pub fn load_sample_sheet(filename: &Path) -> Result<Vec<Vec<String>>> {
     let mut sample_information: Vec<Vec<String>> = Vec::new();
     let mut header: Vec<String> = Vec::new();
     let file_content = fs::read_to_string(filename)?;
@@ -320,7 +320,7 @@ pub fn load_sample_sheet(filename: &Path) -> Result<Vec<Vec<String>>, io::Error>
                     .collect();
                 delimiter = ',';
                 if header.len() < 2 {
-                    panic!("Sample sheet columns should be separated by ',' or '\t'!");
+                    bail!("Sample sheet columns should be separated by ',' or '\t'!");
                 }
             }
             for header_itr in 0..header.len() {
@@ -349,7 +349,7 @@ pub fn load_sample_sheet(filename: &Path) -> Result<Vec<Vec<String>>, io::Error>
             curr_sample_info = Vec::with_capacity(7);
 
             if curr_sample_id == usize::MAX || vals[curr_sample_id].to_string().len() == 0 {
-                panic!(
+                bail!(
                     "sample_id column is mandatory in the samplesheet and must not be an empty string!"
                 );
             } else {
@@ -365,7 +365,7 @@ pub fn load_sample_sheet(filename: &Path) -> Result<Vec<Vec<String>>, io::Error>
                         .chars()
                         .all(|c| ['A', 'C', 'G', 'T'].contains(&c))
                 {
-                    panic!(
+                    bail!(
                         "Index must only contain A, C, G and T letters! found '{}'",
                         vals[curr_i7].to_string()
                     );
@@ -393,7 +393,7 @@ pub fn load_sample_sheet(filename: &Path) -> Result<Vec<Vec<String>>, io::Error>
                     vals[curr_i7_rc].to_string() != "0" &&
                     vals[curr_i7_rc].to_string() != "1"
                 {
-                    panic!(
+                    bail!(
                         "i7_rc must be either '.', '0' or '1' when reverse complementary! found '{}'",
                         vals[curr_i7_rc].to_string()
                     );
@@ -409,7 +409,7 @@ pub fn load_sample_sheet(filename: &Path) -> Result<Vec<Vec<String>>, io::Error>
                     vals[curr_i5_rc].to_string() != "0" &&
                     vals[curr_i5_rc].to_string() != "1"
                 {
-                    panic!(
+                    bail!(
                         "i5_rc must be either '.', '0' or '1' when reverse complementary! found '{}'",
                         vals[curr_i5_rc].to_string()
                     );
@@ -424,12 +424,12 @@ pub fn load_sample_sheet(filename: &Path) -> Result<Vec<Vec<String>>, io::Error>
             }
 
             if curr_sample_info[I7_COLUMN] == "." || curr_sample_info[I7_COLUMN].len() < 3 {
-                panic!("i7 ({}) should be longer than 3 chars!", vals[I7_COLUMN]);
+                bail!("i7 ({}) should be longer than 3 chars!", vals[I7_COLUMN]);
             }
 
             if curr_sample_info[I5_COLUMN] != "." {
                 if curr_sample_info[I5_COLUMN].len() < 3 {
-                    panic!("i5 ({}) should be longer than 3 chars!", vals[I5_COLUMN]);
+                    bail!("i5 ({}) should be longer than 3 chars!", vals[I5_COLUMN]);
                 }
                 if
                     !vals[curr_i5]
@@ -437,7 +437,7 @@ pub fn load_sample_sheet(filename: &Path) -> Result<Vec<Vec<String>>, io::Error>
                         .chars()
                         .all(|c| ['A', 'C', 'G', 'T'].contains(&c))
                 {
-                    panic!(
+                    bail!(
                         "Index must only contain A, C, G and T letters! found '{}'",
                         vals[curr_i5].to_string()
                     );
@@ -449,7 +449,7 @@ pub fn load_sample_sheet(filename: &Path) -> Result<Vec<Vec<String>>, io::Error>
     }
 
     if sample_information.len() == 0 {
-        panic!("Sample sheet seems to be empty! No sample is found!");
+        bail!("Sample sheet seems to be empty! No sample is found!");
     }
 
     Ok(sample_information)
@@ -457,7 +457,7 @@ pub fn load_sample_sheet(filename: &Path) -> Result<Vec<Vec<String>>, io::Error>
 
 pub fn extract_project_samples(
     sample_information: &Vec<Vec<String>>
-) -> Result<HashMap<String, Vec<usize>>, io::Error> {
+) -> Result<HashMap<String, Vec<usize>>> {
     //println!("{} -> {}", template, filename.display());
 
     let mut sample_itr = 0;
@@ -496,7 +496,7 @@ pub fn extract_project_samples(
             curr_project_samples.clear();
         }
         None => {
-            panic!("There must be a project for the whole run with the '.' name!");
+            bail!("There must be a project for the whole run with the '.' name!");
         }
     }
 
@@ -519,9 +519,7 @@ pub fn extract_templates_information(
             bool,
             [usize; 10],
         )
-    >,
-    io::Error
-> {
+    >> {
     /*
     template details = (
                     1,
@@ -562,7 +560,7 @@ pub fn extract_templates_information(
             (curr_sample_info[I5_COLUMN] == "." || curr_sample_info[I5_COLUMN].len() < 3) &&
             curr_template.contains("i5")
         {
-            panic!(
+            bail!(
                 "i5 ({}) should be longer than 3 chars! or the template should not contains i5",
                 curr_sample_info[I5_COLUMN]
             );
@@ -604,7 +602,7 @@ pub fn extract_templates_information(
                         if check_i5 {
                             match i7_item.1.get_mut(&i5) {
                                 Some(_) =>
-                                    panic!(
+                                    bail!(
                                         "Two samples having the same indexes! i7: {} and i5: {}",
                                         &i7,
                                         &i5
@@ -614,7 +612,7 @@ pub fn extract_templates_information(
                                 }
                             }
                         } else {
-                            panic!("Two samples having the same i7 indexes! i7: {}", &i7);
+                            bail!("Two samples having the same i7 indexes! i7: {}", &i7);
                         }
                     }
                     None => {
@@ -658,7 +656,7 @@ pub fn extract_templates_information(
                 );
                 if template_ls.len() > 0 {
                     if tmp.6[9] != barcode_length {
-                        panic!("The barcode length should be the same for all samples!");
+                        bail!("The barcode length should be the same for all samples!");
                     }
                 } else {
                     barcode_length = tmp.6[9];
@@ -849,7 +847,7 @@ pub fn get_all_mismatches<'a>(
     sample_index_map
 }
 
-pub fn reverse_complement(seq: &String) -> Result<String, &'static str> {
+pub fn reverse_complement(seq: &String) -> Result<String> {
     //println!("rc: *{}*", seq);
     let mut out_string = String::new();
     for nec in seq.chars().rev() {
@@ -864,7 +862,7 @@ pub fn reverse_complement(seq: &String) -> Result<String, &'static str> {
             'c' => 'G',
             'G' => 'C',
             'g' => 'C',
-            _ => panic!("Wrong neucltide!"),
+            _ => bail!("Wrong neucltide!"),
         });
     }
     Ok(out_string)

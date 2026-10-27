@@ -6,6 +6,7 @@ use log::{debug, info, warn};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::{path::PathBuf, sync::Mutex};
+use anyhow::{bail, Result};
 
 use crate::variables::*;
 
@@ -416,7 +417,7 @@ impl BufferInfo {
         compression_level: u32,
         compression_threshold: usize,
         writing_threshold: usize,
-    ) -> Self {
+    ) -> Result<Self> {
         info!("Output buffer size: {}", writing_buffer_size);
         info!("Compression buffer size: {}", compression_buffer_size);
         info!(
@@ -426,14 +427,14 @@ impl BufferInfo {
         let mut compressor =
             Compressor::new(CompressionLvl::new(compression_level as i32).unwrap());
         if compression_buffer_size > writing_buffer_size {
-            panic!(
+            bail!(
                 "Compression buffer size '--compression-buffer-size' should be less than Writing buffer size ('--writing-buffer-size')."
             );
         }
         if writing_buffer_size < MIN_BUFFER_SIZE {
-            panic!("Writing buffer size '--writing-buffer-size' will be increased to minimal allowed value ({}).", MIN_BUFFER_SIZE);
+            bail!("Writing buffer size '--writing-buffer-size' will be increased to minimal allowed value ({}).", MIN_BUFFER_SIZE);
         } else if writing_buffer_size > MAX_BUFFER_SIZE {
-            panic!("Writing buffer size '--writing-buffer-size' will be reduced to the maximum allowed value ({}).", MAX_BUFFER_SIZE);
+            bail!("Writing buffer size '--writing-buffer-size' will be reduced to the maximum allowed value ({}).", MAX_BUFFER_SIZE);
         }
 
         let reqiured_output_buffer_size =
@@ -444,14 +445,14 @@ impl BufferInfo {
         );
         debug!("Output buffer flush threshold: {}", writing_threshold);
 
-        Self {
+        Ok(Self {
             writing_buffer_size: writing_buffer_size,
             compression_buffer_size,
             compression_level,
             reqiured_output_buffer_size,
             compression_threshold,
             writing_threshold,
-        }
+        })
     }
 
     pub fn calculate_final_writing_buffer_size(&mut self, max_buffer_size: usize) {
@@ -659,7 +660,7 @@ pub fn create_sample_data_list(
     buffer_info: &BufferInfo,
     read2_has_sequence: bool,
     illumina_format: bool,
-) -> Vec<SampleData> {
+) -> Result<Vec<SampleData>> {
     let mut sample_data_list: Vec<SampleData> = Vec::new();
     let writing_samples = sample_manager.writing_samples();
     let unique_samples_ids = sample_manager.unique_samples_ids();
@@ -668,7 +669,7 @@ pub fn create_sample_data_list(
     let undetermined_label_id = total_samples - 2;
     //debug!("creating samples: {} - {} - {} - {}", total_samples, read2_has_sequence, illumina_format, run_manager.output_dir().display());
     let illumina_header = if illumina_format {
-        run_manager.create_illumina_header_prefix()
+        run_manager.create_illumina_header_prefix()?
     } else {
         String::new()
     };
@@ -722,7 +723,7 @@ pub fn create_sample_data_list(
             sample_data_list.push(sample_data);
         }
     }
-    sample_data_list
+    Ok(sample_data_list)
 }
 
 pub fn clean_output_directory(
@@ -731,14 +732,14 @@ pub fn clean_output_directory(
     buffer_info: &BufferInfo,
     read2_has_sequence: bool,
     illumina_format: bool,
-) {
+) -> Result<()> {
     let writing_samples = sample_manager.writing_samples();
     let unique_samples_ids = sample_manager.unique_samples_ids();
     let sample_information: &Vec<Vec<String>> = sample_manager.sample_information();
     let total_samples = sample_manager.get_sample_count();
     let undetermined_label_id = total_samples - 2;
     let illumina_header = if illumina_format {
-        run_manager.create_illumina_header_prefix()
+        run_manager.create_illumina_header_prefix()?
     } else {
         String::new()
     };
@@ -784,4 +785,5 @@ pub fn clean_output_directory(
             }
         }
     }
+    Ok(())
 }
