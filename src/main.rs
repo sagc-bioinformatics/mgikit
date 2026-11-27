@@ -15,6 +15,55 @@ use termion::terminal_size;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// MGI cal input (in place of -f/-r/-i), shared by demultiplex, template and reformat.
+/// `with_lane` adds --lane for commands that don't already have it.
+fn cal_args(with_lane: bool) -> Vec<Arg> {
+    let number = |id: &'static str, long: &'static str, help: &'static str| {
+        Arg::new(id)
+            .long(long)
+            .requires("arg_cal_dir")
+            .value_parser(clap::value_parser!(u16))
+            .help(help)
+    };
+    let fov = |id: &'static str, long: &'static str, help: &'static str| {
+        Arg::new(id)
+            .long(long)
+            .requires("arg_cal_dir")
+            .value_parser(clap::value_parser!(u32))
+            .help(help)
+    };
+    let mut args = vec![
+        Arg::new("arg_cal_dir")
+            .long("cal-dir")
+            .default_value("")
+            .conflicts_with_all(["arg_read1_file_path", "arg_read2_file_path"])
+            .help(
+                "MGI cal input: one lane's calFile directory (C###R###.cal, one per FOV), read in place of fastq files. Requires --flowcell and --lane. Both QC bases are removed; the barcode stays at the end of read 2."
+            ),
+        Arg::new("arg_flowcell")
+            .long("flowcell")
+            .default_value("")
+            .help("Flowcell ID, required with --cal-dir (cal files don't record it)."),
+        number("arg_cal_read1_cycles", "cal-read1-cycles", "Cal input: read 1 length in bases, without its QC base. Default: BioInfo.csv."),
+        number("arg_cal_read2_cycles", "cal-read2-cycles", "Cal input: read 2 insert length in bases, without its QC base. Default: BioInfo.csv."),
+        number("arg_cal_barcode_len", "cal-barcode-len", "Cal input: barcode cycles. Default: BioInfo.csv `Barcode`."),
+        number("arg_cal_dual_barcode_len", "cal-dual-barcode-len", "Cal input: dual barcode / UMI cycles. Default: BioInfo.csv `Dual Barcode`."),
+        fov("arg_cal_start_col", "cal-start-col", "Cal input: first FOV column (inclusive). Default: from the files present."),
+        fov("arg_cal_end_col", "cal-end-col", "Cal input: last FOV column (inclusive). Default: from the files present."),
+        fov("arg_cal_start_row", "cal-start-row", "Cal input: first FOV row (inclusive). Default: from the files present."),
+        fov("arg_cal_end_row", "cal-end-row", "Cal input: last FOV row (inclusive). Default: from the files present."),
+    ];
+    if with_lane {
+        args.push(
+            Arg::new("arg_lane")
+                .long("lane")
+                .default_value("")
+                .help("The lane (e.g. L01), required with --cal-dir."),
+        );
+    }
+    args
+}
+
 fn print_logo() {
     //let (width, _) = terminal_size().unwrap();
     let (width, _) = match terminal_size() {
@@ -92,6 +141,7 @@ fn main() {
             .subcommand(
                 Command::new("demultiplex")
                     .about("Demultipex fastq files.")
+                    .args(cal_args(false))
                     .arg(
                         Arg::new("arg_input_folder_path")
                             .short('i')
@@ -400,6 +450,7 @@ fn main() {
             .subcommand(
                 Command::new("template")
                     .about("Detect barcode template.")
+                    .args(cal_args(true))
                     .arg(
                         Arg::new("arg_input_folder_path")
                             .short('i')
@@ -540,6 +591,7 @@ fn main() {
             .subcommand(
                 Command::new("reformat")
                     .about("Reformat MGI fastq headers to Illumina's and prepare quality report.")
+                    .args(cal_args(false))
                     .arg(
                         Arg::new("arg_read2_file_path")
                             .short('r')

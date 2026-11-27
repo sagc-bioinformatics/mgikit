@@ -8,6 +8,8 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use anyhow::{bail, Result};
+use std::sync::Arc;
+use crate::cal::input::{find_bioinfo, CalInput, CalOptions};
 
 #[derive(Getters, Setters, CopyGetters, Clone, Default)]
 pub struct RunManager {
@@ -49,6 +51,9 @@ pub struct RunManager {
     check_content: bool,
     #[getset(get_copy = "pub", set = "pub")]
     mgi_full_header: bool,
+    /// MGI cal input (`--cal-dir`), read in place of fastq files.
+    #[getset(get = "pub")]
+    cal_input: Option<Arc<CalInput>>,
 }
 
 impl RunManager {
@@ -71,8 +76,17 @@ impl RunManager {
         comprehensive_scan: bool,
         ignore_undetermined: bool,
         check_content: bool,
-        mgi_full_header: bool
+        mgi_full_header: bool,
+        cal_options: Option<CalOptions>
     ) -> Result<Self> {
+        if let Some(cal) = cal_options {
+            return Self::new_cal(
+                cal, ouput_dir, report_dir, instrument, run, mgi_data, force,
+                input_dir, read1_file_path, read2_file_path, info_file, illumina_format,
+                keep_barcode, comprehensive_scan, ignore_undetermined, check_content,
+                mgi_full_header,
+            );
+        }
         let (paired_read_file_path_final, read_barcode_file_path_final, _) = if input_dir.len() > 0 {
             info!("Input directory: {}", &input_dir);
             get_read_files_from_input_dir(&input_dir, &read1_file_name_suf, &read2_file_name_suf)?
@@ -139,6 +153,88 @@ impl RunManager {
             paired_read_info: ReadInfo::default(),
             check_content,
             mgi_full_header,
+            cal_input: None,
+        })
+    }
+
+    /// Cal input: flowcell and lane come from the command line, the geometry from
+    /// BioInfo.csv and the overrides; nothing is read from fastq files.
+    #[allow(clippy::too_many_arguments)]
+    fn new_cal(
+        cal: CalOptions,
+        ouput_dir: String,
+        report_dir: String,
+        instrument: String,
+        run: String,
+        mgi_data: bool,
+        force: bool,
+        input_dir: String,
+        read1_file_path: String,
+        read2_file_path: String,
+        info_file: String,
+        illumina_format: bool,
+        keep_barcode: bool,
+        comprehensive_scan: bool,
+        ignore_undetermined: bool,
+        check_content: bool,
+        mgi_full_header: bool
+    ) -> Result<Self> {
+        if !input_dir.is_empty() || !read1_file_path.is_empty() || !read2_file_path.is_empty() {
+            bail!("--cal-dir can't be combined with fastq input (-i, -f, -r)!");
+        }
+        if !mgi_data {
+            bail!("--cal-dir is MGI input; it can't be combined with --not-mgi!");
+        }
+        info!("Input cal directory: {}", cal.cal_dir);
+        let bioinfo = find_bioinfo(&info_file, Path::new(&cal.cal_dir));
+        match &bioinfo {
+            Some(path) => info!("Run information file: {}", path.display()),
+            None => warn!("No BioInfo.csv found for the cal input."),
+        }
+        let cal_input = CalInput::open(&cal, bioinfo.as_deref())?;
+
+        let (mut final_instrument, mut final_run) = match &bioinfo {
+            Some(path) if instrument.is_empty() || run.is_empty() => parse_info_file(path),
+            _ => (String::new(), String::new()),
+        };
+        if !instrument.is_empty() {
+            final_instrument = instrument;
+        }
+        if !run.is_empty() {
+            final_run = run;
+        }
+
+        let (output_directory, report_directory) = prepare_output_report_dir(
+            &ouput_dir,
+            &report_dir,
+            force
+        )?;
+        info!("Output directory: {}", output_directory.display());
+        info!("Reports directory: {}", report_directory.display());
+        info!("Validate fastq content: {}", check_content);
+        info!("Trim Barcode: {}", !keep_barcode);
+
+        Ok(Self {
+            input_dir: PathBuf::new(),
+            barcode_reads: PathBuf::new(),
+            paired_reads: PathBuf::new(),
+            output_dir: output_directory,
+            report_dir: report_directory,
+            lane: cal.lane,
+            instrument: final_instrument,
+            run: final_run,
+            mgi_data,
+            force,
+            illumina_format,
+            keep_barcode,
+            comprehensive_scan,
+            ignore_undetermined,
+            read2_has_sequence: true,
+            barcode_read_info: ReadInfo::default(),
+            paired_read_info: ReadInfo::default(),
+            check_content,
+            mgi_full_header,
+            cal_input: Some(Arc::new(cal_input)),
         })
     }
 
@@ -229,8 +325,22 @@ impl RunManager {
         let only_plus_r2: bool;
         let dynamic_demultiplexing = false;
 
-        let mut reader_barcode_read_tmp = get_buf_reader(&self.barcode_reads);
-        let (header, seq, plus, quality) = get_read_parts(&mut reader_barcode_read_tmp);
+        // The first record of each read: from the files, or as the cal reader will produce it.
+        let (barcode_record, paired_record) = match &self.cal_input {
+            Some(cal) => {
+                let (r1, r2) = cal.first_records()?;
+                (get_read_parts(&mut &r2[..]), Some(get_read_parts(&mut &r1[..])))
+            }
+            None => (
+                get_read_parts(&mut get_buf_reader(&self.barcode_reads)),
+                if self.paired_reads().exists() {
+                    Some(get_read_parts(&mut get_buf_reader(&self.paired_reads)))
+                } else {
+                    None
+                },
+            ),
+        };
+        let (header, seq, plus, quality) = barcode_record;
 
         let whole_read_barcode_len = header.len() + seq.len() + plus.len() + quality.len();
 
@@ -262,9 +372,7 @@ impl RunManager {
             );
         }
 
-        let paired_read = if self.paired_reads().exists() {
-            let mut reader_paired_read_buff = get_buf_reader(&self.paired_reads);
-            let (header, seq, plus, quality) = get_read_parts(&mut reader_paired_read_buff);
+        let paired_read = if let Some((header, seq, plus, quality)) = paired_record {
             whole_paired_read_len = header.len() + seq.len() + plus.len() + quality.len();
             //header_length_r1 = header.len();
             paired_read_length = seq.chars().count() - 1;

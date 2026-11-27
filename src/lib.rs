@@ -18,8 +18,11 @@ use std::thread;
 use std::time::Instant;
 use variables::{I5_COLUMN, I7_COLUMN, PROJECT_ID_COLUMN, SAMPLE_COLUMN};
 use anyhow::Result;
+use cal::input::CalOptions;
+use cal::reader::spawn_readers as spawn_cal_readers;
 
 // my modules
+pub mod cal;
 mod file_utils;
 mod formater;
 mod hardware_resources;
@@ -607,7 +610,27 @@ fn demultiplex(
         "Barceode data reader is master reader: {}",
         barcode_process_master
     );
-    let reader_handler = if reader_threads > 0 {
+    // Cal input: the cal readers replace the fastq reader threads.
+    let cal_reader = match run_manager.cal_input() {
+        Some(cal) => {
+            for _ in 0..processing_threads * 2 {
+                empty_sender_rb.send((0, vec![0u8; BUFFER_SIZE]))?;
+                empty_sender_rp.send((0, vec![0u8; BUFFER_SIZE]))?;
+            }
+            Some(spawn_cal_readers(
+                cal.clone(),
+                batch_size,
+                reader_threads,
+                processing_threads,
+                empty_receiver_rb.clone(),
+                empty_receiver_rp.clone(),
+                full_sender.clone(),
+            ))
+        }
+        None => None,
+    };
+
+    let reader_handler = if cal_reader.is_none() && reader_threads > 0 {
         info!(
             "Parallel readers, processing batches of {} reads.",
             batch_size
@@ -679,7 +702,10 @@ fn demultiplex(
         None
     };
 
-    let reader_handler_secondary = if run_manager.paired_read_input() && reader_threads > 1 {
+    let reader_handler_secondary = if cal_reader.is_none()
+        && run_manager.paired_read_input()
+        && reader_threads > 1
+    {
         if reader_threads == 4 {
             Some(parallel_reader_decompressor_thread(
                 run_manager.paired_reads().clone(),
@@ -725,6 +751,7 @@ fn demultiplex(
         None
     };
 
+    let parallel_reader = reader_threads > 0 || cal_reader.is_some();
     let report_manager_arc = Arc::new(Mutex::new(ReportManager::new(
         total_samples,
         allowed_mismatches,
@@ -763,7 +790,7 @@ fn demultiplex(
                         full_receiver,
                         empty_sender_rb,
                         empty_sender_rp,
-                        reader_threads > 0,
+                        parallel_reader,
                         samples_locks_arc,
                         true,
                         &ReformatedSample::default(),
@@ -789,14 +816,21 @@ fn demultiplex(
         full_receiver,
         empty_sender_rb,
         empty_sender_rp,
-        reader_threads > 0,
+        parallel_reader,
         samples_locks_arc,
         true,
         &ReformatedSample::default(),
         vec![true; 10],
     )?;
 
-    if reader_threads > 0 {
+    if let Some(cal_reader) = cal_reader {
+        for handler in processor_pool {
+            handler.join().map_err(|_| anyhow::anyhow!("Worker thread panicked"))??;
+        }
+        cal_reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("Cal reader thread panicked"))??;
+    } else if reader_threads > 0 {
         let _ = match reader_handler {
             Some(handler) => handler.join().unwrap(),
             None => {
@@ -1604,6 +1638,30 @@ fn analyse_fastq(
     Ok(report_manager)
 }
 
+/// `--cal-dir` and its options, if cal input was requested.
+fn cal_options(command: &ArgMatches) -> Option<CalOptions> {
+    let text = |id: &str| command.get_one::<String>(id).cloned().unwrap_or_default();
+    let cycles = |id: &str| command.get_one::<u16>(id).copied();
+    let fov = |id: &str| command.get_one::<u32>(id).copied();
+    let cal_dir = text("arg_cal_dir");
+    if cal_dir.is_empty() {
+        return None;
+    }
+    Some(CalOptions {
+        cal_dir,
+        flowcell: text("arg_flowcell"),
+        lane: text("arg_lane"),
+        read1_cycles: cycles("arg_cal_read1_cycles"),
+        read2_cycles: cycles("arg_cal_read2_cycles"),
+        barcode_len: cycles("arg_cal_barcode_len"),
+        dual_barcode_len: cycles("arg_cal_dual_barcode_len"),
+        start_col: fov("arg_cal_start_col"),
+        end_col: fov("arg_cal_end_col"),
+        start_row: fov("arg_cal_start_row"),
+        end_row: fov("arg_cal_end_row"),
+    })
+}
+
 pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) -> Result<()> {
     //let arg_input_folder_path: &String = demultiplex_command.get_one::<String>("arg_input_folder_path").unwrap();
     //let mut arg_read1_file_path: String = demultiplex_command.get_one::<String>("arg_read1_file_path").unwrap().to_string();
@@ -1710,6 +1768,7 @@ pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) -> Result<()> {
         *demultiplex_command
             .get_one::<bool>("arg_mgi_full_header")
             .unwrap(),
+        cal_options(demultiplex_command),
     )?;
     let (barcode_read_info, paired_read_info) = run_manager.get_read_information()?;
     if run_manager.lane().len() == 0 {
@@ -1792,6 +1851,13 @@ pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) -> Result<()> {
         )
     };
 
+    // Cal input needs at least one reader thread (it replaces the fastq reading).
+    let reader_threads = if run_manager.cal_input().is_some() {
+        reader_threads.max(1)
+    } else {
+        reader_threads
+    };
+
     let max_buffer_size = calculate_largest_buffer_size(
         get_available_memory(arg_memory)?,
         sample_manager.get_sample_count(),
@@ -1852,7 +1918,7 @@ pub fn initiate_demultiplexing(demultiplex_command: &ArgMatches) -> Result<()> {
                 usize::MAX,
             );
         }
-        Err(err) => eprintln!("Error: {}", err),
+        Err(err) => return Err(err),
     };
 
     Ok(())
@@ -2005,6 +2071,7 @@ pub fn detect_template(template_command: &ArgMatches) -> Result<()> {
         true,
         true,
         false,
+        cal_options(template_command),
     )?;
 
     let input_barcode_length: usize = *template_command
@@ -2056,7 +2123,11 @@ pub fn detect_template(template_command: &ArgMatches) -> Result<()> {
     let mut read_cntr: usize = 0;
     let mut matches_stat: HashMap<String, Vec<usize>> = HashMap::new();
     let sample_information = sample_manager.sample_information();
-    let mut barcode_reader = get_buf_reader(run_manager.barcode_reads());
+    // Fastq: the first reads of R2. Cal: the same reads, the first of the lane.
+    let mut barcode_reader: Box<dyn BufRead> = match run_manager.cal_input() {
+        Some(cal) => Box::new(std::io::Cursor::new(cal.first_r2(testing_reads)?)),
+        None => Box::new(get_buf_reader(run_manager.barcode_reads())),
+    };
 
     loop {
         if read_cntr >= testing_reads {
@@ -2324,6 +2395,7 @@ pub fn reformat(reformat_command: &ArgMatches) -> Result<()> {
             .get_one::<bool>("arg_check_content")
             .unwrap(),
         false,
+        cal_options(reformat_command),
     )?;
     let (barcode_read_info, paired_read_info) = run_manager.get_read_information()?;
     if run_manager.lane().len() == 0 {
@@ -2339,14 +2411,19 @@ pub fn reformat(reformat_command: &ArgMatches) -> Result<()> {
         .get_one::<usize>("arg_writing_buffer_size")
         .unwrap();
 
-    let (sample_label_sb, _, sb_lane, _) = parse_sb_file_name(
-        &run_manager
-            .barcode_reads()
-            .file_stem()
-            .unwrap()
-            .to_string_lossy()
-            .to_string(),
-    );
+    // Cal input has no per-sample file name to take the label and lane from.
+    let (sample_label_sb, _, sb_lane, _) = if run_manager.cal_input().is_some() {
+        (String::new(), String::new(), run_manager.lane().clone(), String::new())
+    } else {
+        parse_sb_file_name(
+            &run_manager
+                .barcode_reads()
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+        )
+    };
 
     let mut sample_label = reformat_command
         .get_one::<String>("arg_sample_label")
@@ -2422,10 +2499,33 @@ pub fn reformat(reformat_command: &ArgMatches) -> Result<()> {
 
     let sample_lockes = vec![Mutex::new(false), Mutex::new(false), Mutex::new(false)];
     let samples_locks_arc = Arc::new(sample_lockes);
-    let (empty_sender_dummy, _) = bounded(1);
-    let (_, full_receiver_dummy) = bounded(1);
     let sample_manager = SampleManager::dummy_sample(sample_label.clone());
     info!("Reporting level is: {}", reporting_level);
+    // Fastq input is read by the worker itself; cal input by a cal reader thread.
+    let (empty_sender_rb, empty_receiver_rb) = bounded(2);
+    let (empty_sender_rp, empty_receiver_rp) = bounded(2);
+    let (full_sender, full_receiver) = bounded(2);
+    let cal_reader = match run_manager.cal_input() {
+        Some(cal) => {
+            for _ in 0..2 {
+                empty_sender_rb.send((0, vec![0u8; BUFFER_SIZE]))?;
+                empty_sender_rp.send((0, vec![0u8; BUFFER_SIZE]))?;
+            }
+            let longest = barcode_read_info.read_length().max(paired_read_info.read_length());
+            let batch_size = ((BUFFER_SIZE as f32) / (*longest as f32) * 0.95) as usize;
+            Some(spawn_cal_readers(
+                cal.clone(),
+                batch_size,
+                1,
+                1,
+                // Clones: the originals stay alive, so the worker can always hand buffers back.
+                empty_receiver_rb.clone(),
+                empty_receiver_rp.clone(),
+                full_sender,
+            ))
+        }
+        None => None,
+    };
     let mut report_manager = analyse_fastq(
         &sample_manager,
         &run_manager,
@@ -2435,15 +2535,20 @@ pub fn reformat(reformat_command: &ArgMatches) -> Result<()> {
         5,
         false,
         BUFFER_SIZE,
-        full_receiver_dummy,
-        empty_sender_dummy.clone(),
-        empty_sender_dummy,
-        false,
+        full_receiver,
+        empty_sender_rb,
+        empty_sender_rp,
+        cal_reader.is_some(),
         samples_locks_arc,
         false,
         &reformated_sample,
         vec![true; 10],
     )?;
+    if let Some(cal_reader) = cal_reader {
+        cal_reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("Cal reader thread panicked"))??;
+    }
 
     if reporting_level > 0 {
         report_manager.prepare_final_data(
